@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use std::{
     fmt::Debug,
     iter::Peekable,
+    mem,
     ops::{Add, Range, Sub},
     slice,
     sync::Arc,
@@ -43,6 +44,10 @@ pub struct Scene {
     pub offscreen_surfaces: Vec<OffscreenSurface>,
     /// The sprites whose look follows the clock, which [`Scene::animate`] updates.
     pub(crate) animated_sprites: Vec<AnimatedSprite>,
+    /// Offscreen surfaces whose textures a renderer keeps though no scene in this one paints
+    /// them: those that a surface composited from its texture was rendered with, which a later
+    /// render of that surface composites again (`Scene::retain_nested_offscreen_surfaces`).
+    retained_offscreen_surfaces: Vec<OffscreenSurfaceId>,
 }
 
 /// How an animated sprite looks at one moment: its colour, before the opacity of the element
@@ -190,6 +195,7 @@ impl Scene {
         self.filter_boundaries.clear();
         self.offscreen_surfaces.clear();
         self.animated_sprites.clear();
+        self.retained_offscreen_surfaces.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -377,8 +383,40 @@ impl Scene {
     /// Leaves out the scenes of the offscreen surfaces that a presented frame rendered, whose
     /// textures now hold them, so that presenting the frame again renders none of them.
     pub(crate) fn forget_presented_offscreen_scenes(&mut self) {
+        let mut retained = mem::take(&mut self.retained_offscreen_surfaces);
         for surface in &mut self.offscreen_surfaces {
-            surface.scene = None;
+            if let Some(scene) = surface.scene.take() {
+                scene.for_each_live_offscreen_surface(&mut |id| retained.push(id));
+            }
+        }
+        self.retained_offscreen_surfaces = retained;
+    }
+
+    /// Keeps the textures of the offscreen surfaces that `scene` paints, and of those its own
+    /// surfaces paint, while this scene composites a surface rendered from `scene` without it.
+    ///
+    /// A renderer frees the texture of every offscreen surface that a frame omits, and a surface
+    /// composited from its texture, with no scene, omits those that it was rendered with. Their
+    /// painters still hold them as painted, so that when the outer surface renders again with
+    /// them unchanged, they are composited from their textures, which must still be there.
+    pub(crate) fn retain_nested_offscreen_surfaces(&mut self, scene: &Scene) {
+        let mut retained = mem::take(&mut self.retained_offscreen_surfaces);
+        scene.for_each_live_offscreen_surface(&mut |id| retained.push(id));
+        self.retained_offscreen_surfaces = retained;
+    }
+
+    /// Calls `f` with the id of each offscreen surface whose texture a renderer keeps for this
+    /// scene: those it and its surfaces' scenes paint, and those they retain. A renderer frees the
+    /// textures of the others.
+    pub fn for_each_live_offscreen_surface(&self, f: &mut impl FnMut(OffscreenSurfaceId)) {
+        for id in &self.retained_offscreen_surfaces {
+            f(*id);
+        }
+        for surface in &self.offscreen_surfaces {
+            f(surface.id);
+            if let Some(scene) = surface.scene.as_deref() {
+                scene.for_each_live_offscreen_surface(f);
+            }
         }
     }
 
@@ -1927,5 +1965,40 @@ mod tests {
         scene.insert_primitive(quad());
 
         assert_eq!(batch_kinds(&mut scene), vec!["quad", "backdrop", "quad"]);
+    }
+
+    fn live_ids(scene: &Scene) -> Vec<u64> {
+        let mut ids = Vec::new();
+        scene.for_each_live_offscreen_surface(&mut |id| ids.push(id.0));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    #[test]
+    fn presented_surfaces_keep_the_textures_they_were_rendered_with() {
+        let mut innermost = Scene::default();
+        innermost.insert_primitive(quad());
+        let mut inner = Scene::default();
+        inner.insert_primitive(offscreen(3, Some(Arc::new(innermost))));
+        let mut nested = Scene::default();
+        nested.insert_primitive(offscreen(2, Some(Arc::new(inner))));
+        let mut scene = Scene::default();
+        scene.insert_primitive(offscreen(1, Some(Arc::new(nested))));
+        scene.finish();
+        assert_eq!(live_ids(&scene), vec![1, 2, 3]);
+
+        // Presenting the frame again renders none of its surfaces, and keeps the textures that
+        // a later render of the outer surface composites.
+        scene.forget_presented_offscreen_scenes();
+        assert!(scene.offscreen_surfaces[0].scene.is_none());
+        assert_eq!(live_ids(&scene), vec![1, 2, 3]);
+        scene.forget_presented_offscreen_scenes();
+        assert_eq!(live_ids(&scene), vec![1, 2, 3]);
+
+        // The next frame keeps only what it paints.
+        scene.clear();
+        scene.insert_primitive(offscreen(1, None));
+        assert_eq!(live_ids(&scene), vec![1]);
     }
 }

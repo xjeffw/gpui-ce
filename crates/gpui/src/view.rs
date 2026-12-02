@@ -663,6 +663,18 @@ mod tests {
                 !draw(cx, true, &|_| {}),
                 "an unchanged layer composites its texture"
             );
+            cx.update(|window, _| {
+                let mut live = Vec::new();
+                window
+                    .rendered_frame
+                    .scene
+                    .for_each_live_offscreen_surface(&mut |id| live.push(id));
+                assert!(
+                    live.contains(&NESTED_ID.background_layer()),
+                    "the renderer keeps the texture of the surface's backgrounds, which the \
+                     layer's next render composites"
+                );
+            });
         }
         assert!(
             draw(cx, true, &|root| root.color = 0x334455),

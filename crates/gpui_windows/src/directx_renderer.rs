@@ -518,7 +518,9 @@ impl DirectXRenderer {
         // texture of an earlier frame. Textures of surfaces this frame omits are freed.
         self.prepare_offscreen_surfaces(scene)?;
         let mut live_offscreen_surfaces = HashSet::default();
-        collect_offscreen_surface_ids(scene, &mut live_offscreen_surfaces);
+        scene.for_each_live_offscreen_surface(&mut |id| {
+            live_offscreen_surfaces.insert(id);
+        });
         self.offscreen_surfaces
             .retain(|id, _| live_offscreen_surfaces.contains(id));
 
@@ -2397,16 +2399,6 @@ fn create_blend_state_premultiplied(device: &ID3D11Device) -> Result<ID3D11Blend
 /// Whether `scene` has blur filters, which render it through its target's blur textures.
 fn uses_blur(scene: &Scene) -> bool {
     !scene.backdrop_filters.is_empty() || !scene.filter_boundaries.is_empty()
-}
-
-/// The ids of the offscreen surfaces that `scene` and its surfaces' scenes paint.
-fn collect_offscreen_surface_ids(scene: &Scene, ids: &mut HashSet<OffscreenSurfaceId>) {
-    for surface in &scene.offscreen_surfaces {
-        ids.insert(surface.id);
-        if let Some(scene) = surface.scene.as_deref() {
-            collect_offscreen_surface_ids(scene, ids);
-        }
-    }
 }
 
 /// `surface` as a polychrome sprite whose tile is the whole of its texture, of `texture_size`.

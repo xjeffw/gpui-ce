@@ -993,7 +993,9 @@ impl MetalRenderer {
         )?;
 
         let mut live_offscreen_surfaces = FxHashSet::default();
-        Self::collect_offscreen_surface_ids(scene, &mut live_offscreen_surfaces);
+        scene.for_each_live_offscreen_surface(&mut |id| {
+            live_offscreen_surfaces.insert(id);
+        });
         self.offscreen_surfaces
             .retain(|id, _| live_offscreen_surfaces.contains(id));
 
@@ -1026,15 +1028,6 @@ impl MetalRenderer {
         }
 
         Ok(command_buffer.to_owned())
-    }
-
-    fn collect_offscreen_surface_ids(scene: &Scene, ids: &mut FxHashSet<OffscreenSurfaceId>) {
-        for surface in &scene.offscreen_surfaces {
-            ids.insert(surface.id);
-            if let Some(scene) = surface.scene.as_deref() {
-                Self::collect_offscreen_surface_ids(scene, ids);
-            }
-        }
     }
 
     fn prepare_offscreen_surfaces(

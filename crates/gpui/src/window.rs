@@ -2814,6 +2814,11 @@ impl Window {
                     scene: None,
                     ..surface.clone()
                 };
+                // The surfaces in the layer are composited from their textures, which the
+                // layer's next render composites again.
+                self.next_frame
+                    .scene
+                    .retain_nested_offscreen_surfaces(&scene);
                 self.next_frame
                     .scene
                     .replace_offscreen_surface(layer.index, reused);

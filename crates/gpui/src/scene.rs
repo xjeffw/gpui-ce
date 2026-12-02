@@ -41,6 +41,52 @@ pub struct Scene {
     pub backdrop_filters: Vec<BackdropFilter>,
     pub filter_boundaries: Vec<FilterBoundary>,
     pub offscreen_surfaces: Vec<OffscreenSurface>,
+    /// The sprites whose look follows the clock, which [`Scene::animate`] updates.
+    pub(crate) animated_sprites: Vec<AnimatedSprite>,
+}
+
+/// How an animated sprite looks at one moment: its colour, before the opacity of the element
+/// that painted it, and its transformation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteAppearance {
+    /// The sprite's colour.
+    pub color: Hsla,
+    /// The sprite's transformation, in the window's device pixels.
+    pub transformation: TransformationMatrix,
+}
+
+/// What an animated sprite looks like at any moment, as [`crate::Window::paint_animated_svg`]
+/// paints it: the window applies it each time it presents a frame, so that a sprite that only
+/// turns or changes colour needs no frame to be drawn.
+#[derive(Clone)]
+pub struct SpriteAnimation(Arc<dyn Fn(std::time::Instant) -> SpriteAppearance + Send + Sync>);
+
+impl SpriteAnimation {
+    /// An animation that gives the sprite the look `appearance` returns for a moment.
+    pub fn new(
+        appearance: impl Fn(std::time::Instant) -> SpriteAppearance + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(appearance))
+    }
+
+    /// How the sprite looks at `now`.
+    pub fn appearance(&self, now: std::time::Instant) -> SpriteAppearance {
+        (self.0)(now)
+    }
+}
+
+impl Debug for SpriteAnimation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpriteAnimation")
+    }
+}
+
+/// A monochrome sprite of the scene that animates, with the opacity its colour is painted at.
+#[derive(Clone, Debug)]
+pub(crate) struct AnimatedSprite {
+    index: usize,
+    opacity: f32,
+    animation: SpriteAnimation,
 }
 
 #[expect(missing_docs)]
@@ -60,6 +106,7 @@ impl Scene {
         self.backdrop_filters.clear();
         self.filter_boundaries.clear();
         self.offscreen_surfaces.clear();
+        self.animated_sprites.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -181,6 +228,59 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
+    /// Makes the monochrome sprite inserted last, at `index` of `monochrome_sprites`, follow
+    /// `animation`, at `opacity`.
+    pub(crate) fn animate_sprite(
+        &mut self,
+        index: usize,
+        opacity: f32,
+        animation: SpriteAnimation,
+    ) {
+        self.paint_operations.push(PaintOperation::AnimateSprite {
+            opacity,
+            animation: animation.clone(),
+        });
+        self.animated_sprites.push(AnimatedSprite {
+            index,
+            opacity,
+            animation,
+        });
+    }
+
+    /// Whether the scene holds sprites whose look follows the clock.
+    pub fn is_animated(&self) -> bool {
+        !self.animated_sprites.is_empty()
+    }
+
+    /// Gives each animated sprite the look its animation has at `now`. Sprites that share an
+    /// animation compute it once.
+    pub fn animate(&mut self, now: std::time::Instant) {
+        let mut last: Option<(*const (), SpriteAppearance)> = None;
+        for animated in &self.animated_sprites {
+            let key = Arc::as_ptr(&animated.animation.0) as *const ();
+            let appearance = match last {
+                Some((last_key, appearance)) if last_key == key => appearance,
+                _ => {
+                    let appearance = animated.animation.appearance(now);
+                    last = Some((key, appearance));
+                    appearance
+                }
+            };
+            if let Some(sprite) = self.monochrome_sprites.get_mut(animated.index) {
+                sprite.color = appearance.color.opacity(animated.opacity);
+                sprite.transformation = appearance.transformation;
+            }
+        }
+    }
+
+    /// Leaves out the scenes of the offscreen surfaces that a presented frame rendered, whose
+    /// textures now hold them, so that presenting the frame again renders none of them.
+    pub(crate) fn forget_presented_offscreen_scenes(&mut self) {
+        for surface in &mut self.offscreen_surfaces {
+            surface.scene = None;
+        }
+    }
+
     /// The offscreen surface that is all the scene holds, if it holds one and nothing else.
     pub(crate) fn sole_offscreen_surface(&self) -> Option<&OffscreenSurface> {
         (self.paint_operations.len() == 1 && self.offscreen_surfaces.len() == 1)
@@ -246,11 +346,24 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        // The animation of a sprite follows it, and goes with it when it is clipped away.
+        let mut last_sprite = None;
         for operation in &prev_scene.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Primitive(primitive) => {
+                    let sprites = self.monochrome_sprites.len();
+                    self.insert_primitive(primitive.clone());
+                    last_sprite = (matches!(primitive, Primitive::MonochromeSprite(_))
+                        && self.monochrome_sprites.len() > sprites)
+                        .then_some(sprites);
+                }
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::AnimateSprite { opacity, animation } => {
+                    if let Some(index) = last_sprite.take() {
+                        self.animate_sprite(index, *opacity, animation.clone());
+                    }
+                }
             }
         }
     }
@@ -260,8 +373,28 @@ impl Scene {
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        if self.animated_sprites.is_empty() {
+            self.monochrome_sprites
+                .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        } else {
+            // Sort the same way, and move the indices of the animated sprites along.
+            let mut sorted: Vec<usize> = (0..self.monochrome_sprites.len()).collect();
+            sorted.sort_by_key(|&index| {
+                let sprite = &self.monochrome_sprites[index];
+                (sprite.order, sprite.tile.tile_id)
+            });
+            let mut moved_to = vec![0; sorted.len()];
+            for (to, &from) in sorted.iter().enumerate() {
+                moved_to[from] = to;
+            }
+            self.monochrome_sprites = sorted
+                .iter()
+                .map(|&index| self.monochrome_sprites[index])
+                .collect();
+            for animated in &mut self.animated_sprites {
+                animated.index = moved_to[animated.index];
+            }
+        }
         self.subpixel_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.polychrome_sprites
@@ -330,7 +463,7 @@ impl Scene {
             match operation {
                 PaintOperation::Primitive(primitive) => primitive.translate(delta),
                 PaintOperation::StartLayer(bounds) => *bounds = *bounds + delta,
-                PaintOperation::EndLayer => {}
+                PaintOperation::EndLayer | PaintOperation::AnimateSprite { .. } => {}
             }
         }
 
@@ -447,6 +580,11 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    /// The monochrome sprite inserted just before animates.
+    AnimateSprite {
+        opacity: f32,
+        animation: SpriteAnimation,
+    },
 }
 
 #[derive(Clone)]

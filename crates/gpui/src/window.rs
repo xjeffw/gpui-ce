@@ -1063,6 +1063,9 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// Whether the frame last presented holds animated sprites, which the window presents again
+    /// in every frame without drawing it.
+    pub(crate) animating: Rc<Cell<bool>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1376,6 +1379,7 @@ impl Window {
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let animating = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1485,6 +1489,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let animating = animating.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             move |request_frame_options| {
@@ -1498,6 +1503,7 @@ impl Window {
                 let min_frame_interval = if !request_frame_options.force_render
                     && !request_frame_options.require_presentation
                     && next_frame_callbacks.borrow().is_empty()
+                    && !animating.get()
                 {
                     None
                 } else if !active.get() {
@@ -1558,7 +1564,7 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if needs_present || animating.get() {
                     handle
                         .update(&mut cx, |_, window, _| window.present())
                         .log_err();
@@ -1765,6 +1771,7 @@ impl Window {
             active,
             hovered,
             needs_present,
+            animating,
             input_rate_tracker,
             #[cfg(feature = "input-latency-histogram")]
             input_latency_tracker: InputLatencyTracker::new()?,
@@ -2839,6 +2846,10 @@ impl Window {
 
     #[profiling::function]
     pub(crate) fn present(&mut self) {
+        let animating = self.rendered_frame.scene.is_animated();
+        if animating {
+            self.rendered_frame.scene.animate(std::time::Instant::now());
+        }
         self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "input-latency-histogram")]
         if self.platform_window.last_frame_presented() {
@@ -2847,8 +2858,16 @@ impl Window {
         // A renderer can decline a frame (swapchain out of date, acquire timed out, surface
         // occluded) without reporting an error. Keep the frame pending so the next request
         // presents it again and `draw` knows its offscreen captures are still undelivered.
-        self.needs_present
-            .set(!self.platform_window.last_frame_presented());
+        let presented = self.platform_window.last_frame_presented();
+        self.needs_present.set(!presented);
+        if presented && animating {
+            // The frame is presented again for its animations, and its offscreen surfaces'
+            // textures now hold what it captured.
+            self.rendered_frame
+                .scene
+                .forget_presented_offscreen_scenes();
+        }
+        self.animating.set(animating);
         profiling::finish_frame!();
     }
 
@@ -4350,6 +4369,43 @@ impl Window {
             });
         }
         Ok(())
+    }
+
+    /// Paints a monochrome SVG as [`Window::paint_svg`] does, with the colour and transformation
+    /// that `animation` gives for the moment each frame is presented. The window presents its
+    /// last frame again while one of its sprites animates, without drawing it, so an element that
+    /// only animates this way need not ask for animation frames.
+    ///
+    /// Returns whether the sprite animates. A sprite painted into an offscreen surface is painted
+    /// as it looks now and stays so in the surface's texture, and the caller asks for animation
+    /// frames to repaint it. This method should only be called as part of the paint phase of
+    /// element drawing.
+    pub fn paint_animated_svg(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        path: SharedString,
+        data: Option<&[u8]>,
+        animation: crate::SpriteAnimation,
+        cx: &App,
+    ) -> Result<bool> {
+        let appearance = animation.appearance(std::time::Instant::now());
+        let sprites = self.next_frame.scene.monochrome_sprites.len();
+        self.paint_svg(
+            bounds,
+            path,
+            data,
+            appearance.transformation,
+            appearance.color,
+            cx,
+        )?;
+        if self.offscreen_depth > 0 || self.next_frame.scene.monochrome_sprites.len() == sprites {
+            return Ok(false);
+        }
+        let opacity = self.element_opacity();
+        self.next_frame
+            .scene
+            .animate_sprite(sprites, opacity, animation);
+        Ok(true)
     }
 
     /// Paint a monochrome SVG into the scene for the next frame at the current stacking context.

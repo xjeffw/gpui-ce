@@ -356,6 +356,7 @@ mod tests {
         AppContext, InteractiveElement, MouseButton, ParentElement, Styled, TestAppContext,
         VisualContext, VisualTestContext, div, px, rgb,
     };
+    use std::sync::Arc;
 
     struct SurfaceContent {
         clicks: usize,
@@ -686,6 +687,174 @@ mod tests {
             let _ = window.draw(cx);
             assert!(layer_rendered(window), "a full refresh renders the layer");
             window.present();
+        });
+    }
+
+    const ANIMATED_SVG: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+
+    /// A sprite whose colour moves on each time its animation is asked, in a view of its own.
+    struct AnimatedSprite {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        in_surface: bool,
+    }
+
+    impl Render for AnimatedSprite {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (calls, in_surface) = (self.calls.clone(), self.in_surface);
+            crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let sprite = crate::bounds(bounds.origin, crate::size(px(10.), px(10.)));
+                    let animation = crate::SpriteAnimation::new(move |_| {
+                        let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        crate::SpriteAppearance {
+                            color: crate::hsla((call % 10) as f32 / 10., 1., 0.5, 1.),
+                            transformation: crate::TransformationMatrix::unit(),
+                        }
+                    });
+                    let paint = |window: &mut Window| {
+                        window
+                            .paint_animated_svg(
+                                sprite,
+                                "animated.svg".into(),
+                                Some(ANIMATED_SVG),
+                                animation,
+                                cx,
+                            )
+                            .unwrap()
+                    };
+                    if in_surface {
+                        window.paint_offscreen(SURFACE_ID, bounds, true, |window| {
+                            assert!(!paint(window), "a sprite in a surface cannot animate");
+                        });
+                    } else {
+                        assert!(paint(window));
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+
+    struct AnimatedSpriteRoot {
+        sprite: Entity<AnimatedSprite>,
+    }
+
+    impl Render for AnimatedSpriteRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                AnyView::from(self.sprite.clone()).cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    fn sprite_color(window: &Window) -> crate::Hsla {
+        window.rendered_frame.scene.monochrome_sprites[0].color
+    }
+
+    #[crate::test]
+    fn animated_sprite_changes_when_presented_without_a_draw(cx: &mut TestAppContext) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| AnimatedSpriteRoot {
+            sprite: cx.new(|_| AnimatedSprite {
+                calls: calls.clone(),
+                in_surface: false,
+            }),
+        });
+        cx.run_until_parked();
+        present(cx);
+        cx.update(|window, cx| {
+            assert!(window.rendered_frame.scene.is_animated());
+            assert!(window.animating.get());
+            let before = sprite_color(window);
+            window.present();
+            let after = sprite_color(window);
+            assert_ne!(before, after, "presenting again moves the animation on");
+            assert_eq!(
+                after.h,
+                ((calls.load(std::sync::atomic::Ordering::SeqCst) - 1) % 10) as f32 / 10.
+            );
+            // A draw that replays the cached view keeps the sprite's animation.
+            root.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            window.present();
+            assert!(window.rendered_frame.scene.is_animated());
+            let before = sprite_color(window);
+            window.present();
+            assert_ne!(before, sprite_color(window));
+        });
+    }
+
+    #[crate::test]
+    fn animated_sprite_in_a_surface_is_painted_as_it_looks(cx: &mut TestAppContext) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_, cx) = cx.add_window_view(|_, cx| AnimatedSpriteRoot {
+            sprite: cx.new(|_| AnimatedSprite {
+                calls: calls.clone(),
+                in_surface: true,
+            }),
+        });
+        cx.run_until_parked();
+        present(cx);
+        cx.update(|window, _| {
+            assert!(!window.rendered_frame.scene.is_animated());
+            assert!(!window.animating.get());
+        });
+    }
+
+    #[crate::test]
+    fn presenting_an_animated_frame_again_renders_no_surface(cx: &mut TestAppContext) {
+        struct Both {
+            sprite: Entity<AnimatedSprite>,
+            content: Entity<SurfaceContent>,
+        }
+        impl Render for Both {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        AnyView::from(self.content.clone()).cached_offscreen(
+                            StyleRefinement::default().w_1_2().h_full(),
+                            SURFACE_ID,
+                        ),
+                    )
+                    .child(
+                        AnyView::from(self.sprite.clone())
+                            .cached(StyleRefinement::default().w_1_2().h_full()),
+                    )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, cx| Both {
+            sprite: cx.new(|_| AnimatedSprite {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                in_surface: false,
+            }),
+            content: cx.new(|_| SurfaceContent { clicks: 0 }),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window
+                    .rendered_frame
+                    .scene
+                    .offscreen_surfaces
+                    .iter()
+                    .any(|surface| surface.scene.is_some())
+            );
+            window.present();
+            assert!(
+                window
+                    .rendered_frame
+                    .scene
+                    .offscreen_surfaces
+                    .iter()
+                    .all(|surface| surface.scene.is_none()),
+                "a presented surface's texture holds its capture"
+            );
         });
     }
 

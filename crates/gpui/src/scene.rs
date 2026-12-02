@@ -81,12 +81,95 @@ impl Debug for SpriteAnimation {
     }
 }
 
-/// A monochrome sprite of the scene that animates, with the opacity its colour is painted at.
+/// The colour of a glyph at any moment, as [`crate::Window::with_color_animations`] paints it:
+/// the window applies it each time it presents a frame, so that text whose colours cycle needs
+/// no frame to be drawn.
+#[derive(Clone)]
+pub struct ColorAnimation(Arc<dyn Fn(std::time::Instant) -> Hsla + Send + Sync>);
+
+impl ColorAnimation {
+    /// An animation that gives the glyph the colour `color` returns for a moment.
+    pub fn new(color: impl Fn(std::time::Instant) -> Hsla + Send + Sync + 'static) -> Self {
+        Self(Arc::new(color))
+    }
+
+    /// The glyph's colour at `now`.
+    pub fn color(&self, now: std::time::Instant) -> Hsla {
+        (self.0)(now)
+    }
+}
+
+impl Debug for ColorAnimation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ColorAnimation")
+    }
+}
+
+/// What makes a sprite of the scene change as frames are presented.
+#[derive(Clone, Debug)]
+pub(crate) enum SpriteMotion {
+    /// Its colour and its transformation.
+    Appearance(SpriteAnimation),
+    /// Its colour alone.
+    Color(ColorAnimation),
+}
+
+impl SpriteMotion {
+    fn key(&self) -> *const () {
+        match self {
+            SpriteMotion::Appearance(animation) => Arc::as_ptr(&animation.0) as *const (),
+            SpriteMotion::Color(animation) => Arc::as_ptr(&animation.0) as *const (),
+        }
+    }
+
+    fn at(&self, now: std::time::Instant) -> (Hsla, Option<TransformationMatrix>) {
+        match self {
+            SpriteMotion::Appearance(animation) => {
+                let appearance = animation.appearance(now);
+                (appearance.color, Some(appearance.transformation))
+            }
+            SpriteMotion::Color(animation) => (animation.color(now), None),
+        }
+    }
+}
+
+/// The list of sprites an animated sprite is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnimatedSpriteKind {
+    Monochrome,
+    Subpixel,
+}
+
+/// A sprite of the scene that animates, with the opacity its colour is painted at.
 #[derive(Clone, Debug)]
 pub(crate) struct AnimatedSprite {
+    kind: AnimatedSpriteKind,
     index: usize,
     opacity: f32,
-    animation: SpriteAnimation,
+    animation: SpriteMotion,
+}
+
+/// Sorts `sprites` by `key`, moving the indices of the animated sprites of `kind` along.
+fn sort_sprites<T: Copy, K: Ord>(
+    sprites: &mut Vec<T>,
+    key: impl Fn(&T) -> K,
+    animated: &mut [AnimatedSprite],
+    kind: AnimatedSpriteKind,
+) {
+    if !animated.iter().any(|sprite| sprite.kind == kind) {
+        sprites.sort_by_key(key);
+        return;
+    }
+    let mut sorted: Vec<usize> = (0..sprites.len()).collect();
+    sorted.sort_by_key(|&index| key(&sprites[index]));
+    let mut moved_to = vec![0; sorted.len()];
+    for (to, &from) in sorted.iter().enumerate() {
+        moved_to[from] = to;
+    }
+    *sprites = sorted.iter().map(|&index| sprites[index]).collect();
+    for sprite in animated.iter_mut().filter(|sprite| sprite.kind == kind) {
+        sprite.index = moved_to[sprite.index];
+    }
 }
 
 #[expect(missing_docs)]
@@ -228,19 +311,22 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
-    /// Makes the monochrome sprite inserted last, at `index` of `monochrome_sprites`, follow
-    /// `animation`, at `opacity`.
+    /// Makes the sprite inserted last, at `index` of the sprites of `kind`, follow `animation`,
+    /// at `opacity`.
     pub(crate) fn animate_sprite(
         &mut self,
+        kind: AnimatedSpriteKind,
         index: usize,
         opacity: f32,
-        animation: SpriteAnimation,
+        animation: SpriteMotion,
     ) {
         self.paint_operations.push(PaintOperation::AnimateSprite {
+            kind,
             opacity,
             animation: animation.clone(),
         });
         self.animated_sprites.push(AnimatedSprite {
+            kind,
             index,
             opacity,
             animation,
@@ -255,20 +341,35 @@ impl Scene {
     /// Gives each animated sprite the look its animation has at `now`. Sprites that share an
     /// animation compute it once.
     pub fn animate(&mut self, now: std::time::Instant) {
-        let mut last: Option<(*const (), SpriteAppearance)> = None;
+        let mut last: Option<(*const (), (Hsla, Option<TransformationMatrix>))> = None;
         for animated in &self.animated_sprites {
-            let key = Arc::as_ptr(&animated.animation.0) as *const ();
-            let appearance = match last {
-                Some((last_key, appearance)) if last_key == key => appearance,
+            let key = animated.animation.key();
+            let (color, transformation) = match last {
+                Some((last_key, look)) if last_key == key => look,
                 _ => {
-                    let appearance = animated.animation.appearance(now);
-                    last = Some((key, appearance));
-                    appearance
+                    let look = animated.animation.at(now);
+                    last = Some((key, look));
+                    look
                 }
             };
-            if let Some(sprite) = self.monochrome_sprites.get_mut(animated.index) {
-                sprite.color = appearance.color.opacity(animated.opacity);
-                sprite.transformation = appearance.transformation;
+            let color = color.opacity(animated.opacity);
+            let (sprite_color, sprite_transformation) = match animated.kind {
+                AnimatedSpriteKind::Monochrome => {
+                    let Some(sprite) = self.monochrome_sprites.get_mut(animated.index) else {
+                        continue;
+                    };
+                    (&mut sprite.color, &mut sprite.transformation)
+                }
+                AnimatedSpriteKind::Subpixel => {
+                    let Some(sprite) = self.subpixel_sprites.get_mut(animated.index) else {
+                        continue;
+                    };
+                    (&mut sprite.color, &mut sprite.transformation)
+                }
+            };
+            *sprite_color = color;
+            if let Some(transformation) = transformation {
+                *sprite_transformation = transformation;
             }
         }
     }
@@ -351,17 +452,32 @@ impl Scene {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
-                    let sprites = self.monochrome_sprites.len();
+                    let (monochrome, subpixel) =
+                        (self.monochrome_sprites.len(), self.subpixel_sprites.len());
                     self.insert_primitive(primitive.clone());
-                    last_sprite = (matches!(primitive, Primitive::MonochromeSprite(_))
-                        && self.monochrome_sprites.len() > sprites)
-                        .then_some(sprites);
+                    last_sprite = match primitive {
+                        Primitive::MonochromeSprite(_)
+                            if self.monochrome_sprites.len() > monochrome =>
+                        {
+                            Some((AnimatedSpriteKind::Monochrome, monochrome))
+                        }
+                        Primitive::SubpixelSprite(_) if self.subpixel_sprites.len() > subpixel => {
+                            Some((AnimatedSpriteKind::Subpixel, subpixel))
+                        }
+                        _ => None,
+                    };
                 }
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
-                PaintOperation::AnimateSprite { opacity, animation } => {
-                    if let Some(index) = last_sprite.take() {
-                        self.animate_sprite(index, *opacity, animation.clone());
+                PaintOperation::AnimateSprite {
+                    kind,
+                    opacity,
+                    animation,
+                } => {
+                    if let Some((last_kind, index)) = last_sprite.take()
+                        && last_kind == *kind
+                    {
+                        self.animate_sprite(*kind, index, *opacity, animation.clone());
                     }
                 }
             }
@@ -373,30 +489,18 @@ impl Scene {
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
-        if self.animated_sprites.is_empty() {
-            self.monochrome_sprites
-                .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        } else {
-            // Sort the same way, and move the indices of the animated sprites along.
-            let mut sorted: Vec<usize> = (0..self.monochrome_sprites.len()).collect();
-            sorted.sort_by_key(|&index| {
-                let sprite = &self.monochrome_sprites[index];
-                (sprite.order, sprite.tile.tile_id)
-            });
-            let mut moved_to = vec![0; sorted.len()];
-            for (to, &from) in sorted.iter().enumerate() {
-                moved_to[from] = to;
-            }
-            self.monochrome_sprites = sorted
-                .iter()
-                .map(|&index| self.monochrome_sprites[index])
-                .collect();
-            for animated in &mut self.animated_sprites {
-                animated.index = moved_to[animated.index];
-            }
-        }
-        self.subpixel_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        sort_sprites(
+            &mut self.monochrome_sprites,
+            |sprite| (sprite.order, sprite.tile.tile_id),
+            &mut self.animated_sprites,
+            AnimatedSpriteKind::Monochrome,
+        );
+        sort_sprites(
+            &mut self.subpixel_sprites,
+            |sprite| (sprite.order, sprite.tile.tile_id),
+            &mut self.animated_sprites,
+            AnimatedSpriteKind::Subpixel,
+        );
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
@@ -580,10 +684,11 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
-    /// The monochrome sprite inserted just before animates.
+    /// The sprite of `kind` inserted just before animates.
     AnimateSprite {
+        kind: AnimatedSpriteKind,
         opacity: f32,
-        animation: SpriteAnimation,
+        animation: SpriteMotion,
     },
 }
 
@@ -1553,6 +1658,73 @@ mod tests {
             size: crate::size(DevicePixels(100), DevicePixels(100)),
             opacity: 1.0,
             scene,
+        }
+    }
+
+    fn subpixel_glyph(x: f32, tile: u32) -> SubpixelSprite {
+        SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds: Bounds {
+                origin: Point {
+                    x: sp(x),
+                    y: sp(0.0),
+                },
+                size: Size {
+                    width: sp(5.0),
+                    height: sp(5.0),
+                },
+            },
+            content_mask: mask(),
+            color: crate::black(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Subpixel,
+                },
+                tile_id: crate::TileId(tile),
+                padding: 0,
+                bounds: Default::default(),
+            },
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    #[test]
+    fn colour_animation_follows_its_glyph_through_sorting_and_replay() {
+        let red = crate::hsla(0.0, 1.0, 0.5, 1.0);
+        let animation = ColorAnimation::new(move |_| red);
+        let mut scene = Scene::default();
+        // Apart, the glyphs share an order and sort by their tiles, the animated one last.
+        for (x, tile) in [(0.0, 3), (10.0, 1), (20.0, 2)] {
+            scene.insert_primitive(subpixel_glyph(x, tile));
+            if tile == 3 {
+                scene.animate_sprite(
+                    AnimatedSpriteKind::Subpixel,
+                    scene.subpixel_sprites.len() - 1,
+                    0.5,
+                    SpriteMotion::Color(animation.clone()),
+                );
+            }
+        }
+        let mut replayed = Scene::default();
+        replayed.replay(0..scene.len(), &scene);
+        for scene in [&mut scene, &mut replayed] {
+            scene.finish();
+            scene.animate(std::time::Instant::now());
+            let tiles: Vec<_> = scene
+                .subpixel_sprites
+                .iter()
+                .map(|s| s.tile.tile_id.0)
+                .collect();
+            assert_eq!(tiles, [1, 2, 3]);
+            assert_eq!(scene.subpixel_sprites[2].color, red.opacity(0.5));
+            assert_eq!(scene.subpixel_sprites[0].color, crate::black());
+            assert_eq!(
+                scene.subpixel_sprites[2].transformation,
+                TransformationMatrix::unit(),
+                "a colour animation leaves the transformation"
+            );
         }
     }
 

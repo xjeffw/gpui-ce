@@ -1038,6 +1038,10 @@ pub struct Window {
     rendered_background_layers: FxHashMap<OffscreenSurfaceId, (Size<DevicePixels>, Arc<Scene>)>,
     /// How many offscreen surfaces are being painted, one inside the other.
     offscreen_depth: usize,
+    /// The colours that [`Window::with_color_animations`] animates glyphs painted in.
+    color_animations: Vec<(Hsla, crate::ColorAnimation)>,
+    /// Whether a glyph in one of those colours was painted where it cannot animate.
+    color_animation_missed: bool,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -1748,6 +1752,8 @@ impl Window {
             background_layers: FxHashMap::default(),
             rendered_background_layers: FxHashMap::default(),
             offscreen_depth: 0,
+            color_animations: Vec::new(),
+            color_animation_missed: false,
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -4185,6 +4191,18 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        // A glyph in a colour of `with_color_animations` takes the animation's colour, at the
+        // opacity of the colour it is painted in.
+        let animation = self.color_animation_for(color);
+        let (color, animated_opacity) = match &animation {
+            Some(animation) => {
+                let opacity = color.a;
+                let mut animated = animation.color(std::time::Instant::now());
+                animated.a *= opacity;
+                (animated, opacity)
+            }
+            None => (color, 1.0),
+        };
         let (integer_origin, params) =
             self.glyph_render_params(origin, font_id, glyph_id, font_size, color);
         let subpixel_rendering = params.subpixel_rendering;
@@ -4204,7 +4222,8 @@ impl Window {
             };
             let content_mask = self.snapped_content_mask();
 
-            if subpixel_rendering {
+            let (kind, sprites) = if subpixel_rendering {
+                let sprites = self.next_frame.scene.subpixel_sprites.len();
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
                     order: 0,
                     pad: 0,
@@ -4214,7 +4233,13 @@ impl Window {
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
+                let inserted = self.next_frame.scene.subpixel_sprites.len() > sprites;
+                (
+                    crate::scene::AnimatedSpriteKind::Subpixel,
+                    inserted.then_some(sprites),
+                )
             } else {
+                let sprites = self.next_frame.scene.monochrome_sprites.len();
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
                     order: 0,
                     pad: 0,
@@ -4224,9 +4249,62 @@ impl Window {
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
+                let inserted = self.next_frame.scene.monochrome_sprites.len() > sprites;
+                (
+                    crate::scene::AnimatedSpriteKind::Monochrome,
+                    inserted.then_some(sprites),
+                )
+            };
+            if let (Some(animation), Some(index)) = (animation, sprites) {
+                if self.offscreen_depth > 0 {
+                    self.color_animation_missed = true;
+                } else {
+                    self.next_frame.scene.animate_sprite(
+                        kind,
+                        index,
+                        animated_opacity * element_opacity,
+                        crate::scene::SpriteMotion::Color(animation),
+                    );
+                }
             }
         }
         Ok(())
+    }
+
+    /// The animation of glyphs painted in `color`, which [`Window::with_color_animations`] gives.
+    pub(crate) fn color_animation_for(&self, color: Hsla) -> Option<crate::ColorAnimation> {
+        if self.color_animations.is_empty() || color.a <= 0.0 {
+            return None;
+        }
+        self.color_animations
+            .iter()
+            .find(|(key, _)| key.h == color.h && key.s == color.s && key.l == color.l)
+            .map(|(_, animation)| animation.clone())
+    }
+
+    /// Paints what `f` paints with the monochrome glyphs it paints in one of the colours of
+    /// `animations` taking their colour from that colour's animation, each time the window
+    /// presents a frame: a colour is a key that stands for the animation, matched by its hue,
+    /// saturation and lightness, and its alpha is the opacity the animation's colour is painted
+    /// at. Glyphs whose colours only change this way need no frame to be drawn.
+    ///
+    /// Returns what `f` returns, and whether every glyph in one of those colours animates. One
+    /// painted into an offscreen surface is painted in the colour its animation has now and
+    /// stays so in the surface's texture, and the caller asks for animation frames to repaint it.
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_color_animations<R>(
+        &mut self,
+        animations: Vec<(Hsla, crate::ColorAnimation)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, bool) {
+        self.invalidator.debug_assert_paint();
+        let outer = mem::replace(&mut self.color_animations, animations);
+        let outer_missed = mem::replace(&mut self.color_animation_missed, false);
+        let result = f(self);
+        self.color_animations = outer;
+        let missed = mem::replace(&mut self.color_animation_missed, outer_missed);
+        self.color_animation_missed |= missed;
+        (result, !missed)
     }
 
     /// Returns the device pixels that [`Window::paint_glyph`] covers when it paints a monochrome
@@ -4402,9 +4480,12 @@ impl Window {
             return Ok(false);
         }
         let opacity = self.element_opacity();
-        self.next_frame
-            .scene
-            .animate_sprite(sprites, opacity, animation);
+        self.next_frame.scene.animate_sprite(
+            crate::scene::AnimatedSpriteKind::Monochrome,
+            sprites,
+            opacity,
+            crate::scene::SpriteMotion::Appearance(animation),
+        );
         Ok(true)
     }
 

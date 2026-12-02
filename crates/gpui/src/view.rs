@@ -859,6 +859,42 @@ mod tests {
     }
 
     #[crate::test]
+    fn glyph_colour_keys_match_whatever_their_opacity(cx: &mut TestAppContext) {
+        struct Keys;
+        impl Render for Keys {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        let key = crate::hsla(0.25, 0.75, 0.5, 1.0);
+                        let animation = crate::ColorAnimation::new(|_| crate::black());
+                        let (_, animated) =
+                            window.with_color_animations(vec![(key, animation)], |window| {
+                                assert!(window.color_animation_for(key).is_some());
+                                assert!(window.color_animation_for(key.opacity(0.5)).is_some());
+                                assert!(
+                                    window.color_animation_for(key.opacity(0.0)).is_none(),
+                                    "a hidden glyph does not animate"
+                                );
+                                assert!(
+                                    window
+                                        .color_animation_for(crate::hsla(0.5, 0.75, 0.5, 1.0))
+                                        .is_none()
+                                );
+                            });
+                        assert!(animated);
+                        assert!(window.color_animation_for(key).is_none());
+                    },
+                )
+                .size_full()
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Keys);
+        cx.run_until_parked();
+        present(cx);
+    }
+
+    #[crate::test]
     fn unpresented_offscreen_capture_carries_into_the_next_draw(cx: &mut TestAppContext) {
         let (root, cx) = cx.add_window_view(|_, cx| SurfaceRoot {
             content: cx.new(|_| SurfaceContent { clicks: 0 }),

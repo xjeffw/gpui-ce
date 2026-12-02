@@ -583,6 +583,112 @@ mod tests {
         });
     }
 
+    /// A layer with a surface's backgrounds and a quad of its own, which needs a texture.
+    struct ReusedLayerRoot {
+        color: u32,
+        surface_dirty: bool,
+    }
+
+    impl Render for ReusedLayerRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (color, surface_dirty) = (self.color, self.surface_dirty);
+            crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let surface_bounds =
+                        crate::bounds(bounds.origin, crate::size(px(40.), px(40.)));
+                    let quad_bounds = crate::bounds(
+                        bounds.origin + crate::point(px(50.), px(0.)),
+                        crate::size(px(40.), px(40.)),
+                    );
+                    window.with_background_layer(LAYER_ID, bounds, 0.5, |window| {
+                        window.paint_offscreen(
+                            NESTED_ID,
+                            surface_bounds,
+                            surface_dirty,
+                            |window| {
+                                window.paint_quad(crate::fill(surface_bounds, rgb(0x112233)));
+                            },
+                        );
+                        window.paint_quad(crate::fill(quad_bounds, rgb(color)));
+                    });
+                },
+            )
+            .size_full()
+        }
+    }
+
+    fn layer_rendered(window: &Window) -> bool {
+        window
+            .rendered_frame
+            .scene
+            .offscreen_surfaces
+            .iter()
+            .find(|surface| surface.id == LAYER_ID)
+            .expect("the layer's surface")
+            .scene
+            .is_some()
+    }
+
+    #[crate::test]
+    fn unchanged_background_layer_reuses_its_texture(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, _| ReusedLayerRoot {
+            color: 0x223344,
+            surface_dirty: true,
+        });
+        cx.run_until_parked();
+        present(cx);
+        let draw = |cx: &mut VisualTestContext,
+                    present: bool,
+                    update: &dyn Fn(&mut ReusedLayerRoot)|
+         -> bool {
+            cx.update(|window, cx| {
+                root.update(cx, |root, cx| {
+                    update(root);
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+                let rendered = layer_rendered(window);
+                if present {
+                    window.present();
+                }
+                rendered
+            })
+        };
+        // The layer was rendered with the surface's repaint, in the frame before.
+        assert!(!draw(cx, true, &|root| root.surface_dirty = false));
+        for _ in 0..3 {
+            assert!(
+                !draw(cx, true, &|_| {}),
+                "an unchanged layer composites its texture"
+            );
+        }
+        assert!(
+            draw(cx, true, &|root| root.color = 0x334455),
+            "a changed background renders the layer"
+        );
+        assert!(!draw(cx, true, &|_| {}));
+        assert!(
+            draw(cx, true, &|root| root.surface_dirty = true),
+            "a repainted surface in the layer renders the layer"
+        );
+        assert!(!draw(cx, true, &|root| root.surface_dirty = false));
+        // A frame that renders the layer is replaced before it is presented: the next one
+        // renders the layer from the same scene.
+        assert!(draw(cx, false, &|root| root.color = 0x445566));
+        assert!(
+            draw(cx, true, &|_| {}),
+            "an unpresented render carries into the next draw"
+        );
+        assert!(!draw(cx, true, &|_| {}));
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+            assert!(layer_rendered(window), "a full refresh renders the layer");
+            window.present();
+        });
+    }
+
     #[crate::test]
     fn unpresented_offscreen_capture_carries_into_the_next_draw(cx: &mut TestAppContext) {
         let (root, cx) = cx.add_window_view(|_, cx| SurfaceRoot {

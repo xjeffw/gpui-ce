@@ -1033,6 +1033,9 @@ pub struct Window {
     /// The background layers of the frame being painted, by id and by the depth of the offscreen
     /// surfaces they were started in.
     background_layers: FxHashMap<(OffscreenSurfaceId, usize), PendingBackgroundLayer>,
+    /// What the texture of each background layer of the last frame holds: the scene it was last
+    /// rendered from, at the size it was rendered at (`reuse_unchanged_background_layers`).
+    rendered_background_layers: FxHashMap<OffscreenSurfaceId, (Size<DevicePixels>, Arc<Scene>)>,
     /// How many offscreen surfaces are being painted, one inside the other.
     offscreen_depth: usize,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
@@ -1737,6 +1740,7 @@ impl Window {
             element_opacity: 1.0,
             background_layer: None,
             background_layers: FxHashMap::default(),
+            rendered_background_layers: FxHashMap::default(),
             offscreen_depth: 0,
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -2703,6 +2707,7 @@ impl Window {
             self.platform_window.set_input_handler(input_handler);
         }
 
+        self.reuse_unchanged_background_layers();
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
@@ -2760,6 +2765,54 @@ impl Window {
         self.needs_present.set(true);
 
         ArenaClearNeeded::new(&cx.element_arena)
+    }
+
+    /// Leaves out of the frame the render of each background layer that would paint its texture
+    /// as it was last rendered: the same backgrounds, at the same size, with no surface in it
+    /// repainted. Its composite reuses the texture instead, so that a frame which changes nothing
+    /// behind translucent backgrounds, as one that only turns a spinner, renders no layer.
+    ///
+    /// A frame drawn but not presented passes its renders on to the next one
+    /// (`Scene::inherit_offscreen_scenes`), which then renders the layer from the same scene.
+    fn reuse_unchanged_background_layers(&mut self) {
+        let mut rendered = mem::take(&mut self.rendered_background_layers);
+        for ((id, depth), layer) in &self.background_layers {
+            // The layers started inside an offscreen surface went with its scene.
+            if *depth != 0 {
+                continue;
+            }
+            let Some(surface) = self.next_frame.scene.offscreen_surfaces.get(layer.index) else {
+                continue;
+            };
+            // A layer of one surface's backgrounds and nothing else is that surface faded, and
+            // has no texture of its own.
+            if surface.id != *id {
+                continue;
+            }
+            let Some(scene) = surface.scene.clone() else {
+                continue;
+            };
+            let unchanged = !self.refresh_offscreen_surfaces
+                && rendered.get(id).is_some_and(|(size, rendered)| {
+                    *size == surface.size && scene.paints_as_rendered(rendered)
+                });
+            if unchanged {
+                let reused = OffscreenSurface {
+                    scene: None,
+                    ..surface.clone()
+                };
+                self.next_frame
+                    .scene
+                    .replace_offscreen_surface(layer.index, reused);
+                let texture = rendered
+                    .remove(id)
+                    .expect("an unchanged layer was rendered");
+                self.rendered_background_layers.insert(*id, texture);
+            } else {
+                self.rendered_background_layers
+                    .insert(*id, (surface.size, scene));
+            }
+        }
     }
 
     fn record_entities_accessed(&mut self, cx: &mut App) {

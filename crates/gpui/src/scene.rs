@@ -187,6 +187,41 @@ impl Scene {
             .then(|| &self.offscreen_surfaces[0])
     }
 
+    /// Whether this scene, what a background layer holds, paints what `rendered` painted when the
+    /// layer's texture was rendered from it: the same quads and the same offscreen surfaces, none
+    /// of which this scene repaints. A layer holds only quads and offscreen surfaces, so anything
+    /// else counts as a difference.
+    pub(crate) fn paints_as_rendered(&self, rendered: &Scene) -> bool {
+        self.paint_operations.len() == rendered.paint_operations.len()
+            && self
+                .paint_operations
+                .iter()
+                .zip(&rendered.paint_operations)
+                .all(|operations| match operations {
+                    (
+                        PaintOperation::Primitive(Primitive::Quad(quad)),
+                        PaintOperation::Primitive(Primitive::Quad(rendered)),
+                    ) => quad == rendered,
+                    (
+                        PaintOperation::Primitive(Primitive::OffscreenSurface(surface)),
+                        PaintOperation::Primitive(Primitive::OffscreenSurface(rendered)),
+                    ) => {
+                        surface.scene.is_none()
+                            && surface.order == rendered.order
+                            && surface.id == rendered.id
+                            && surface.bounds == rendered.bounds
+                            && surface.content_mask == rendered.content_mask
+                            && surface.size == rendered.size
+                            && surface.opacity == rendered.opacity
+                    }
+                    (PaintOperation::StartLayer(bounds), PaintOperation::StartLayer(rendered)) => {
+                        bounds == rendered
+                    }
+                    (PaintOperation::EndLayer, PaintOperation::EndLayer) => true,
+                    _ => false,
+                })
+    }
+
     /// Replaces the offscreen surface at `index` with `surface`, which takes the draw order of the
     /// one it replaces, in the scene's paint operations as well.
     pub(crate) fn replace_offscreen_surface(&mut self, index: usize, surface: OffscreenSurface) {
@@ -817,7 +852,7 @@ pub enum PrimitiveBatch {
     OffscreenSurfaces(Range<usize>),
 }
 
-#[derive(Default, Debug, Copy, Clone)]
+#[derive(Default, Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {

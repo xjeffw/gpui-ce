@@ -1194,8 +1194,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
+        let mut state = self.borrow_mut();
         let state_ptr = self.0.clone();
+
+        // A window that is neither maximized nor fullscreen returns to this size when the
+        // compositor unmaximizes it, as it does to a size from a configure.
+        if !state.maximized && !state.fullscreen {
+            state.window_bounds.size = size;
+        }
 
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
@@ -1545,6 +1551,10 @@ impl PlatformWindow for WaylandWindow {
             .surface_state
             .set_exclusive_zone(f32::from(zone) as i32);
         state.surface.commit();
+    }
+
+    fn tiling(&self) -> Tiling {
+        self.borrow().tiling
     }
 
     fn window_decorations(&self) -> Decorations {

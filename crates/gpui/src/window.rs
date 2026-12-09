@@ -16,10 +16,10 @@ use crate::{
     ScaledFilter, ScaledPixels, Scene, Shadow, SharedString, Size, StrikethroughStyle, Style,
     SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController,
     TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle, TextStyleRefinement,
-    ThermalState, TransformationMatrix, Transition, TransitionState, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, px, rems, size,
-    transparent_black,
+    ThermalState, Tiling, TransformationMatrix, Transition, TransitionState, Underline,
+    UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls,
+    WindowDecorations, WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, px, rems,
+    size, transparent_black,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
@@ -2393,6 +2393,14 @@ impl Window {
     /// Returns whether the title bar window controls need to be rendered by the application (Wayland and X11)
     pub fn window_decorations(&self) -> Decorations {
         self.platform_window.window_decorations()
+    }
+
+    /// Returns the edges of the window that the window manager tiles, whatever its decorations
+    /// (Wayland and X11). A window tiled on any edge, as a tiling window manager lays its windows
+    /// out, has the size the window manager gives it, so [`Self::resize`] does not move it.
+    /// Elsewhere no edge is tiled.
+    pub fn tiling(&self) -> Tiling {
+        self.platform_window.tiling()
     }
 
     /// Returns which window controls are currently visible (Wayland)

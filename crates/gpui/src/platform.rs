@@ -719,6 +719,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
+    /// The edges of the window that the window manager tiles, whatever its decorations.
+    fn tiling(&self) -> Tiling {
+        Tiling::default()
+    }
     fn set_app_id(&mut self, _app_id: &str) {}
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())

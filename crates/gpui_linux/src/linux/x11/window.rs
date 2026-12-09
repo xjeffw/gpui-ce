@@ -1771,20 +1771,27 @@ impl PlatformWindow for X11Window {
         match state.decorations {
             WindowDecorations::Server => Decorations::Server,
             WindowDecorations::Client => {
-                let tiling = if state.fullscreen {
-                    Tiling::tiled()
-                } else if let Some(edge_constraints) = &state.edge_constraints {
-                    edge_constraints.to_tiling()
-                } else {
-                    // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
-                    Tiling {
-                        top: state.maximized_vertical,
-                        bottom: state.maximized_vertical,
-                        left: state.maximized_horizontal,
-                        right: state.maximized_horizontal,
-                    }
-                };
-                Decorations::Client { tiling }
+                drop(state);
+                Decorations::Client {
+                    tiling: self.tiling(),
+                }
+            }
+        }
+    }
+
+    fn tiling(&self) -> Tiling {
+        let state = self.0.state.borrow();
+        if state.fullscreen {
+            Tiling::tiled()
+        } else if let Some(edge_constraints) = &state.edge_constraints {
+            edge_constraints.to_tiling()
+        } else {
+            // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
+            Tiling {
+                top: state.maximized_vertical,
+                bottom: state.maximized_vertical,
+                left: state.maximized_horizontal,
+                right: state.maximized_horizontal,
             }
         }
     }

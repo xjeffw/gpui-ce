@@ -213,8 +213,12 @@ impl CosmicTextSystemState {
         let db = self.font_system.db_mut();
         for bytes in fonts {
             match bytes {
+                // Data that lives as long as the program, such as a mapped font file, is
+                // read in place rather than copied to the heap.
                 Cow::Borrowed(embedded_font) => {
-                    db.load_font_data(embedded_font.to_vec());
+                    db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
+                        embedded_font,
+                    )));
                 }
                 Cow::Owned(bytes) => {
                     db.load_font_data(bytes);

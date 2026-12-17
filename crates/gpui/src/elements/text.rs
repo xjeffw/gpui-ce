@@ -618,6 +618,8 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    /// The width that the text was cut to fit, or `None` when it was laid out whole.
+    truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -775,10 +777,14 @@ impl TextLayout {
                 // 2. wrap_width matches (or both are None)
                 // 3. truncate_width is None (if truncate_width is Some, we need to re-layout
                 //    because the previous layout may have been computed without truncation)
+                // 4. the cached layout was not truncated either, since the size of text cut to
+                //    a narrow width is not the size of the whole text, which a parent that
+                //    measures its content asks for after laying it out at the narrow width
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && let Some(size) = text_layout.size
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
                     && truncation.width.is_none()
+                    && text_layout.truncate_width.is_none()
                 {
                     return size;
                 }
@@ -810,6 +816,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width: truncation.width,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -828,6 +835,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width: truncation.width,
                     size: Some(size),
                     bounds: None,
                 });
@@ -1331,6 +1339,7 @@ impl IntoElement for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::px;
 
     #[test]
     fn test_into_element_for() {
@@ -1360,5 +1369,87 @@ mod tests {
             make_text_unstable_id(false).id,
             make_text_unstable_id(true).id
         );
+    }
+
+    /// A row of entries that share its width, as the tabs of a tab bar do: each has no width of
+    /// its own until it grows, and centers a label that it ellipsizes.
+    struct SharedWidthRow;
+
+    impl crate::Render for SharedWidthRow {
+        fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+
+            let entry = |selector: &'static str, label: &'static str| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_stretch()
+                    .w(px(0.))
+                    .flex_grow()
+                    .flex_shrink()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .flex_grow()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .px(px(7.))
+                            .child(
+                                div()
+                                    .debug_selector(|| selector.into())
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_overflow(TextOverflow::Truncate("…".into()))
+                                    .child(div().min_w_0().overflow_hidden().child(label)),
+                            ),
+                    )
+                    .child(div().h(px(4.)).flex_shrink_0())
+            };
+            div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .child(entry("SHORT", "Messages"))
+                .child(entry("LONG", "a label too long to show whole"))
+        }
+    }
+
+    #[gpui::test]
+    fn an_ellipsized_label_that_fits_keeps_the_width_of_its_text(cx: &mut crate::TestAppContext) {
+        let window = cx.open_window(crate::size(px(400.), px(100.)), |_, _| SharedWidthRow);
+        cx.run_until_parked();
+
+        let (short, long, text_width) = window
+            .update(cx, |_, window, _| {
+                let bounds = &window.rendered_frame.debug_bounds;
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let text = "Messages";
+                let text_width = window
+                    .text_system()
+                    .shape_line(text.into(), font_size, &[style.to_run(text.len())], None)
+                    .width;
+                (
+                    bounds.get("SHORT").copied(),
+                    bounds.get("LONG").copied(),
+                    text_width,
+                )
+            })
+            .unwrap();
+        let short = short.expect("the bounds of SHORT");
+        let long = long.expect("the bounds of LONG");
+
+        // Laid out at no width before its entry grew, the label still asks for all of its text.
+        assert_eq!(short.size.width, text_width.ceil());
+        // One that does not fit takes the width of its entry within its padding, half the row
+        // less 7 pixels on each side, and loses its end.
+        assert_eq!(long.size.width, px(200. - 2. * 7.));
     }
 }

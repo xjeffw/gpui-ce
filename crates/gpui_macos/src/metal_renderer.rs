@@ -2531,6 +2531,7 @@ mod tests {
             size: size(DevicePixels(16), DevicePixels(16)),
             opacity,
             scene,
+            opacity_animation: None,
         });
         outer.finish();
         outer

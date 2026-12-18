@@ -44,6 +44,8 @@ pub struct Scene {
     pub offscreen_surfaces: Vec<OffscreenSurface>,
     /// The sprites whose look follows the clock, which [`Scene::animate`] updates.
     pub(crate) animated_sprites: Vec<AnimatedSprite>,
+    /// How many of `offscreen_surfaces` have an opacity animation.
+    animated_surfaces: usize,
     /// Offscreen surfaces whose textures a renderer keeps though no scene in this one paints
     /// them: those that a surface composited from its texture was rendered with, which a later
     /// render of that surface composites again (`Scene::retain_nested_offscreen_surfaces`).
@@ -90,16 +92,41 @@ impl Debug for SpriteAnimation {
 /// the window applies it each time it presents a frame, so that text whose colours cycle needs
 /// no frame to be drawn.
 #[derive(Clone)]
-pub struct ColorAnimation(Arc<dyn Fn(std::time::Instant) -> Hsla + Send + Sync>);
+pub struct ColorAnimation(Arc<dyn Fn(std::time::Instant) -> ColorFrame + Send + Sync>);
+
+/// The colour of an animated glyph at one moment, as a [`ColorAnimation`] gives it, and when that
+/// colour next changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorFrame {
+    /// The glyph's colour.
+    pub color: Hsla,
+    /// When the colour next changes, or `None` when it keeps this one from now on.
+    pub next_change: Option<std::time::Instant>,
+}
 
 impl ColorAnimation {
-    /// An animation that gives the glyph the colour `color` returns for a moment.
+    /// An animation that gives the glyph the colour `color` returns for a moment, which changes
+    /// continuously: the window presents every frame for it.
     pub fn new(color: impl Fn(std::time::Instant) -> Hsla + Send + Sync + 'static) -> Self {
-        Self(Arc::new(color))
+        Self(Arc::new(move |now| ColorFrame {
+            color: color(now),
+            next_change: Some(now),
+        }))
+    }
+
+    /// An animation that gives the glyph the colour `frame` returns for a moment, which also
+    /// says when that colour next changes: the window presents frames for it only then.
+    pub fn paced(frame: impl Fn(std::time::Instant) -> ColorFrame + Send + Sync + 'static) -> Self {
+        Self(Arc::new(frame))
     }
 
     /// The glyph's colour at `now`.
     pub fn color(&self, now: std::time::Instant) -> Hsla {
+        (self.0)(now).color
+    }
+
+    /// The glyph's colour at `now`, and when it next changes.
+    pub fn frame(&self, now: std::time::Instant) -> ColorFrame {
         (self.0)(now)
     }
 }
@@ -107,6 +134,41 @@ impl ColorAnimation {
 impl Debug for ColorAnimation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ColorAnimation")
+    }
+}
+
+/// The opacity of an offscreen surface at one moment, as an [`OpacityAnimation`] gives it, and
+/// when that opacity next changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpacityFrame {
+    /// The opacity the surface is composited at.
+    pub opacity: f32,
+    /// When the opacity next changes, or `None` when it keeps this one from now on.
+    pub next_change: Option<std::time::Instant>,
+}
+
+/// The opacity of an offscreen surface at any moment, as [`crate::Window::paint_offscreen_animated`]
+/// paints it: the window applies it each time it presents a frame, and presents frames only
+/// when it changes, so that a surface that only fades in and out, as a blinking cursor does,
+/// needs no frame to be drawn.
+#[derive(Clone)]
+pub struct OpacityAnimation(Arc<dyn Fn(std::time::Instant) -> OpacityFrame + Send + Sync>);
+
+impl OpacityAnimation {
+    /// An animation that gives the surface the opacity `frame` returns for a moment.
+    pub fn new(frame: impl Fn(std::time::Instant) -> OpacityFrame + Send + Sync + 'static) -> Self {
+        Self(Arc::new(frame))
+    }
+
+    /// The surface's opacity at `now`, and when it next changes.
+    pub fn frame(&self, now: std::time::Instant) -> OpacityFrame {
+        (self.0)(now)
+    }
+}
+
+impl Debug for OpacityAnimation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpacityAnimation")
     }
 }
 
@@ -127,13 +189,24 @@ impl SpriteMotion {
         }
     }
 
-    fn at(&self, now: std::time::Instant) -> (Hsla, Option<TransformationMatrix>) {
+    /// The look at `now`, and when it next changes.
+    fn at(
+        &self,
+        now: std::time::Instant,
+    ) -> (
+        Hsla,
+        Option<TransformationMatrix>,
+        Option<std::time::Instant>,
+    ) {
         match self {
             SpriteMotion::Appearance(animation) => {
                 let appearance = animation.appearance(now);
-                (appearance.color, Some(appearance.transformation))
+                (appearance.color, Some(appearance.transformation), Some(now))
             }
-            SpriteMotion::Color(animation) => (animation.color(now), None),
+            SpriteMotion::Color(animation) => {
+                let frame = animation.frame(now);
+                (frame.color, None, frame.next_change)
+            }
         }
     }
 }
@@ -195,6 +268,7 @@ impl Scene {
         self.filter_boundaries.clear();
         self.offscreen_surfaces.clear();
         self.animated_sprites.clear();
+        self.animated_surfaces = 0;
         self.retained_offscreen_surfaces.clear();
     }
 
@@ -245,7 +319,16 @@ impl Scene {
             return;
         }
 
-        let order = if is_filter_boundary {
+        // A surface whose opacity animates sorts above everything painted before it, so that
+        // the frames presented for its animation can composite all of that from one texture
+        // (`Scene::cache_below_animations`).
+        let is_animated_surface = matches!(
+            &primitive,
+            Primitive::OffscreenSurface(surface) if surface.opacity_animation.is_some()
+        );
+        let order = if is_animated_surface && self.layer_stack.is_empty() {
+            self.primitive_bounds.insert_above_all(clipped_bounds)
+        } else if is_filter_boundary {
             let order_bounds = if clipped_bounds.is_empty() {
                 *primitive.bounds()
             } else {
@@ -310,6 +393,9 @@ impl Scene {
             }
             Primitive::OffscreenSurface(surface) => {
                 surface.order = order;
+                if surface.opacity_animation.is_some() {
+                    self.animated_surfaces += 1;
+                }
                 self.offscreen_surfaces.push(surface.clone());
             }
         }
@@ -339,18 +425,50 @@ impl Scene {
         });
     }
 
-    /// Whether the scene holds sprites whose look follows the clock.
+    /// Whether the scene holds sprites or offscreen surfaces whose look follows the clock.
     pub fn is_animated(&self) -> bool {
-        !self.animated_sprites.is_empty()
+        !self.animated_sprites.is_empty() || self.animated_surfaces > 0
     }
 
-    /// Gives each animated sprite the look its animation has at `now`. Sprites that share an
-    /// animation compute it once.
-    pub fn animate(&mut self, now: std::time::Instant) {
-        let mut last: Option<(*const (), (Hsla, Option<TransformationMatrix>))> = None;
+    /// Gives each animated sprite the look its animation has at `now`, and each animated
+    /// offscreen surface its opacity. Sprites that share an animation compute it once.
+    ///
+    /// Returns when the scene next looks different: the earliest moment at which an animation
+    /// changes next (`now` for one that changes continuously), or `None` when nothing in it
+    /// changes again.
+    pub fn animate(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut next_change = self.animate_sprites(now);
+        if self.animated_surfaces > 0 {
+            for surface in &mut self.offscreen_surfaces {
+                let Some(animation) = &surface.opacity_animation else {
+                    continue;
+                };
+                let frame = animation.frame(now);
+                surface.opacity = frame.opacity.clamp(0.0, 1.0);
+                next_change = match (next_change, frame.next_change) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
+        next_change
+    }
+
+    /// Gives each animated sprite its look at `now`, and returns when the first of them next
+    /// changes.
+    fn animate_sprites(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut next_change: Option<std::time::Instant> = None;
+        let mut last: Option<(
+            *const (),
+            (
+                Hsla,
+                Option<TransformationMatrix>,
+                Option<std::time::Instant>,
+            ),
+        )> = None;
         for animated in &self.animated_sprites {
             let key = animated.animation.key();
-            let (color, transformation) = match last {
+            let (color, transformation, changes) = match last {
                 Some((last_key, look)) if last_key == key => look,
                 _ => {
                     let look = animated.animation.at(now);
@@ -358,6 +476,9 @@ impl Scene {
                     look
                 }
             };
+            if let Some(changes) = changes {
+                next_change = Some(next_change.map_or(changes, |next| next.min(changes)));
+            }
             let color = color.opacity(animated.opacity);
             let (sprite_color, sprite_transformation) = match animated.kind {
                 AnimatedSpriteKind::Monochrome => {
@@ -378,6 +499,7 @@ impl Scene {
                 *sprite_transformation = transformation;
             }
         }
+        next_change
     }
 
     /// Leaves out the scenes of the offscreen surfaces that a presented frame rendered, whose
@@ -390,6 +512,333 @@ impl Scene {
             }
         }
         self.retained_offscreen_surfaces = retained;
+    }
+
+    /// Moves everything that the frames presented again for the scene's animations draw alike
+    /// into an offscreen surface with the id `id`, of the size of the window, `size`, so that
+    /// those frames composite all of it from one texture, rendered once, instead of rendering it
+    /// again. What stays above the texture is the animated sprites and surfaces, and what is drawn
+    /// after them where they or what stays with them could change it: everything else draws
+    /// first, in its own order, and what a frame presents stays the same.
+    ///
+    /// The scene's paint operations, which a later frame replays, stay as they are. Returns
+    /// whether anything moved: nothing does when no animation is above any primitive, or when a
+    /// content-filter group ends above the lowest animation.
+    pub(crate) fn cache_below_animations(
+        &mut self,
+        id: OffscreenSurfaceId,
+        size: Size<DevicePixels>,
+    ) -> bool {
+        let animated_monochrome: Vec<usize> = self
+            .animated_sprites
+            .iter()
+            .filter(|animated| animated.kind == AnimatedSpriteKind::Monochrome)
+            .map(|animated| animated.index)
+            .collect();
+        let animated_subpixel: Vec<usize> = self
+            .animated_sprites
+            .iter()
+            .filter(|animated| animated.kind == AnimatedSpriteKind::Subpixel)
+            .map(|animated| animated.index)
+            .collect();
+        let sprite_orders = animated_monochrome
+            .iter()
+            .filter_map(|index| {
+                self.monochrome_sprites
+                    .get(*index)
+                    .map(|sprite| sprite.order)
+            })
+            .chain(
+                animated_subpixel
+                    .iter()
+                    .filter_map(|index| self.subpixel_sprites.get(*index).map(|s| s.order)),
+            );
+        let surface_orders = self
+            .offscreen_surfaces
+            .iter()
+            .filter(|surface| surface.opacity_animation.is_some())
+            .map(|surface| surface.order);
+        let Some(boundary) = sprite_orders.chain(surface_orders).min() else {
+            return false;
+        };
+        // A group renders what it holds apart, so it would have to move whole.
+        if self
+            .filter_boundaries
+            .last()
+            .is_some_and(|last| last.order >= boundary)
+        {
+            return false;
+        }
+
+        // The primitives from the lowest animation up, in the order a frame draws them, each with
+        // the region whose pixels it changes or reads.
+        type Region = SmallVec<[Bounds<ScaledPixels>; 4]>;
+        let mut above: Vec<(DrawOrder, PrimitiveKind, usize, Region, bool)> = Vec::new();
+        fn one(bounds: Bounds<ScaledPixels>) -> Region {
+            smallvec::smallvec![bounds]
+        }
+        fn clipped(
+            bounds: Bounds<ScaledPixels>,
+            mask: &ContentMask<ScaledPixels>,
+        ) -> Bounds<ScaledPixels> {
+            bounds.intersect(&mask.bounds)
+        }
+        fn blur_reach(filters: &[ScaledFilter]) -> ScaledPixels {
+            let radius: f32 = filters
+                .iter()
+                .map(|filter| match filter {
+                    ScaledFilter::Blur(radius) => radius.0,
+                    _ => 0.,
+                })
+                .sum();
+            ScaledPixels(radius * 3. + 2.)
+        }
+        // A quad without a background paints its border alone, which leaves its middle to what
+        // is around it: a window's border is drawn around all of the window.
+        fn quad_region(quad: &Quad) -> Region {
+            let full = || one(clipped(quad.bounds, &quad.content_mask));
+            if !quad.background.is_transparent() {
+                return full();
+            }
+            let (widths, radii, bounds) = (quad.border_widths, quad.corner_radii, quad.bounds);
+            if quad.border_color.is_transparent()
+                || [widths.top, widths.right, widths.bottom, widths.left]
+                    .iter()
+                    .all(|width| width.0 <= 0.)
+            {
+                return Region::new();
+            }
+            let top = widths.top.0.max(radii.top_left.0).max(radii.top_right.0);
+            let bottom = widths
+                .bottom
+                .0
+                .max(radii.bottom_left.0)
+                .max(radii.bottom_right.0);
+            let left = widths.left.0.max(radii.top_left.0).max(radii.bottom_left.0);
+            let right = widths
+                .right
+                .0
+                .max(radii.top_right.0)
+                .max(radii.bottom_right.0);
+            let (x, y) = (bounds.origin.x.0, bounds.origin.y.0);
+            let (width, height) = (bounds.size.width.0, bounds.size.height.0);
+            if top + bottom >= height || left + right >= width {
+                return full();
+            }
+            let rect = |x: f32, y: f32, width: f32, height: f32| Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(y)),
+                size: Size {
+                    width: ScaledPixels(width),
+                    height: ScaledPixels(height),
+                },
+            };
+            [
+                rect(x, y, width, top),
+                rect(x, y + height - bottom, width, bottom),
+                rect(x, y + top, left, height - top - bottom),
+                rect(x + width - right, y + top, right, height - top - bottom),
+            ]
+            .into_iter()
+            .map(|strip| clipped(strip, &quad.content_mask))
+            .filter(|strip| !strip.is_empty())
+            .collect()
+        }
+        macro_rules! collect_above {
+            ($items:expr, $kind:expr, |$item:ident, $index:ident| $region:expr, $animated:expr) => {
+                let start = $items.partition_point(|item| item.order < boundary);
+                for ($index, $item) in $items.iter().enumerate().skip(start) {
+                    above.push(($item.order, $kind, $index, $region, $animated));
+                }
+            };
+        }
+        collect_above!(
+            self.shadows,
+            PrimitiveKind::Shadow,
+            |shadow, _index| one(clipped(
+                shadow
+                    .bounds
+                    .dilate(ScaledPixels(shadow.blur_radius.0 * 3. + 2.)),
+                &shadow.content_mask
+            )),
+            false
+        );
+        collect_above!(
+            self.quads,
+            PrimitiveKind::Quad,
+            |quad, _index| quad_region(quad),
+            false
+        );
+        collect_above!(
+            self.paths,
+            PrimitiveKind::Path,
+            |path, _index| one(clipped(path.bounds, &path.content_mask)),
+            false
+        );
+        collect_above!(
+            self.underlines,
+            PrimitiveKind::Underline,
+            |underline, _index| one(clipped(underline.bounds, &underline.content_mask)),
+            false
+        );
+        collect_above!(
+            self.monochrome_sprites,
+            PrimitiveKind::MonochromeSprite,
+            |sprite, index| one(clipped(sprite.bounds, &sprite.content_mask)),
+            animated_monochrome.contains(&index)
+        );
+        collect_above!(
+            self.subpixel_sprites,
+            PrimitiveKind::SubpixelSprite,
+            |sprite, index| one(clipped(sprite.bounds, &sprite.content_mask)),
+            animated_subpixel.contains(&index)
+        );
+        collect_above!(
+            self.polychrome_sprites,
+            PrimitiveKind::PolychromeSprite,
+            |sprite, _index| one(clipped(sprite.bounds, &sprite.content_mask)),
+            false
+        );
+        collect_above!(
+            self.surfaces,
+            PrimitiveKind::Surface,
+            |surface, _index| one(clipped(surface.bounds, &surface.content_mask)),
+            false
+        );
+        collect_above!(
+            self.offscreen_surfaces,
+            PrimitiveKind::OffscreenSurface,
+            |surface, _index| one(clipped(surface.bounds, &surface.content_mask)),
+            surface.opacity_animation.is_some()
+        );
+        // A backdrop filter reads around the region it blurs.
+        collect_above!(
+            self.backdrop_filters,
+            PrimitiveKind::BackdropFilter,
+            |filter, _index| one(filter.bounds.dilate(blur_reach(&filter.filters))),
+            false
+        );
+        above.sort_by_key(|(order, kind, index, _, _)| (*order, *kind, *index));
+
+        // What stays above the texture: the animations, and what a frame draws after something
+        // that stays, in a region that overlaps its own, whose pixels the animations change.
+        let mut kept_regions: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut stays = std::collections::HashSet::new();
+        for (_, kind, index, region, animated) in &above {
+            let overlaps = || {
+                region
+                    .iter()
+                    .any(|rect| kept_regions.iter().any(|kept| kept.intersects(rect)))
+            };
+            if *animated || overlaps() {
+                kept_regions.extend(region.iter().copied());
+                stays.insert((*kind, *index));
+            }
+        }
+        let total = self.shadows.len()
+            + self.quads.len()
+            + self.paths.len()
+            + self.underlines.len()
+            + self.monochrome_sprites.len()
+            + self.subpixel_sprites.len()
+            + self.polychrome_sprites.len()
+            + self.surfaces.len()
+            + self.backdrop_filters.len()
+            + self.filter_boundaries.len()
+            + self.offscreen_surfaces.len();
+        if total == stays.len() {
+            return false;
+        }
+
+        fn split<T>(
+            items: &mut Vec<T>,
+            kind: PrimitiveKind,
+            stays: &std::collections::HashSet<(PrimitiveKind, usize)>,
+        ) -> Vec<T> {
+            let mut moved = Vec::new();
+            let mut kept = Vec::new();
+            for (index, item) in mem::take(items).into_iter().enumerate() {
+                if stays.contains(&(kind, index)) {
+                    kept.push(item);
+                } else {
+                    moved.push(item);
+                }
+            }
+            *items = kept;
+            moved
+        }
+        // An animated sprite's index among those of its kind that stay.
+        let kept_before = |kind: PrimitiveKind, index: usize| {
+            stays
+                .iter()
+                .filter(|(stay_kind, stay_index)| *stay_kind == kind && *stay_index < index)
+                .count()
+        };
+        for animated in &mut self.animated_sprites {
+            animated.index = match animated.kind {
+                AnimatedSpriteKind::Monochrome => {
+                    kept_before(PrimitiveKind::MonochromeSprite, animated.index)
+                }
+                AnimatedSpriteKind::Subpixel => {
+                    kept_before(PrimitiveKind::SubpixelSprite, animated.index)
+                }
+            };
+        }
+        let mut cached = Scene {
+            shadows: split(&mut self.shadows, PrimitiveKind::Shadow, &stays),
+            quads: split(&mut self.quads, PrimitiveKind::Quad, &stays),
+            paths: split(&mut self.paths, PrimitiveKind::Path, &stays),
+            underlines: split(&mut self.underlines, PrimitiveKind::Underline, &stays),
+            monochrome_sprites: split(
+                &mut self.monochrome_sprites,
+                PrimitiveKind::MonochromeSprite,
+                &stays,
+            ),
+            subpixel_sprites: split(
+                &mut self.subpixel_sprites,
+                PrimitiveKind::SubpixelSprite,
+                &stays,
+            ),
+            polychrome_sprites: split(
+                &mut self.polychrome_sprites,
+                PrimitiveKind::PolychromeSprite,
+                &stays,
+            ),
+            surfaces: split(&mut self.surfaces, PrimitiveKind::Surface, &stays),
+            backdrop_filters: split(
+                &mut self.backdrop_filters,
+                PrimitiveKind::BackdropFilter,
+                &stays,
+            ),
+            filter_boundaries: mem::take(&mut self.filter_boundaries),
+            offscreen_surfaces: split(
+                &mut self.offscreen_surfaces,
+                PrimitiveKind::OffscreenSurface,
+                &stays,
+            ),
+            ..Scene::default()
+        };
+        cached.retained_offscreen_surfaces = mem::take(&mut self.retained_offscreen_surfaces);
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: Size {
+                width: ScaledPixels(size.width.0 as f32),
+                height: ScaledPixels(size.height.0 as f32),
+            },
+        };
+        self.offscreen_surfaces.insert(
+            0,
+            OffscreenSurface {
+                order: boundary - 1,
+                id,
+                bounds,
+                content_mask: ContentMask { bounds },
+                size,
+                opacity: 1.0,
+                scene: Some(Arc::new(cached)),
+                opacity_animation: None,
+            },
+        );
+        true
     }
 
     /// Keeps the textures of the offscreen surfaces that `scene` paints, and of those its own
@@ -689,7 +1138,7 @@ impl Scene {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default, Hash)]
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -1467,6 +1916,8 @@ pub struct OffscreenSurface {
     pub size: Size<DevicePixels>,
     pub opacity: f32,
     pub scene: Option<Arc<Scene>>,
+    /// What gives the surface its opacity as frames are presented, in place of `opacity`.
+    pub opacity_animation: Option<OpacityAnimation>,
 }
 
 impl From<OffscreenSurface> for Primitive {
@@ -1696,6 +2147,7 @@ mod tests {
             size: crate::size(DevicePixels(100), DevicePixels(100)),
             opacity: 1.0,
             scene,
+            opacity_animation: None,
         }
     }
 
@@ -1726,6 +2178,46 @@ mod tests {
             },
             transformation: TransformationMatrix::unit(),
         }
+    }
+
+    #[test]
+    fn a_paced_colour_animation_says_when_the_scene_changes_next() {
+        let red = crate::hsla(0.0, 1.0, 0.5, 1.0);
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_millis(250);
+        let scene_with = |next_change| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(subpixel_glyph(0.0, 1));
+            scene.animate_sprite(
+                AnimatedSpriteKind::Subpixel,
+                0,
+                1.0,
+                SpriteMotion::Color(ColorAnimation::paced(move |_| ColorFrame {
+                    color: red,
+                    next_change,
+                })),
+            );
+            scene.finish();
+            scene
+        };
+        assert_eq!(scene_with(Some(later)).animate(now), Some(later));
+        let mut settled = scene_with(None);
+        assert_eq!(
+            settled.animate(now),
+            None,
+            "a settled glyph presents no more frames"
+        );
+        assert_eq!(settled.subpixel_sprites[0].color, red);
+        // One that changes continuously asks for every frame.
+        let mut scene = scene_with(Some(later));
+        scene.insert_primitive(subpixel_glyph(10.0, 2));
+        scene.animate_sprite(
+            AnimatedSpriteKind::Subpixel,
+            1,
+            1.0,
+            SpriteMotion::Color(ColorAnimation::new(move |_| red)),
+        );
+        assert_eq!(scene.animate(now), Some(now));
     }
 
     #[test]
@@ -1836,6 +2328,204 @@ mod tests {
             content_mask: mask(),
             ..Default::default()
         }
+    }
+
+    fn fading(id: u64, opacity: f32) -> OffscreenSurface {
+        OffscreenSurface {
+            opacity_animation: Some(OpacityAnimation::new(move |_| OpacityFrame {
+                opacity,
+                next_change: None,
+            })),
+            ..offscreen(id, None)
+        }
+    }
+
+    fn window_size() -> Size<DevicePixels> {
+        crate::size(DevicePixels(100), DevicePixels(100))
+    }
+
+    #[test]
+    fn what_is_below_the_lowest_animation_moves_into_one_surface() {
+        let red = crate::hsla(0.0, 1.0, 0.5, 1.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(subpixel_glyph(0.0, 1));
+        scene.insert_primitive(fading(7, 0.5));
+        // A glyph painted afterwards over the surface, which animates its colour.
+        scene.insert_primitive(subpixel_glyph(0.0, 2));
+        scene.animate_sprite(
+            AnimatedSpriteKind::Subpixel,
+            scene.subpixel_sprites.len() - 1,
+            1.0,
+            SpriteMotion::Color(ColorAnimation::new(move |_| red)),
+        );
+        scene.insert_primitive(detached_quad());
+        scene.finish();
+        let operations = scene.len();
+
+        assert!(scene.cache_below_animations(OffscreenSurfaceId(99), window_size()));
+        let below = &scene.offscreen_surfaces[0];
+        assert_eq!(below.id, OffscreenSurfaceId(99));
+        let cached = below.scene.as_deref().unwrap();
+        assert_eq!(
+            cached.quads.len(),
+            2,
+            "the detached quad sorts below the surface too"
+        );
+        assert_eq!(cached.subpixel_sprites.len(), 1);
+        assert!(scene.quads.is_empty());
+        assert_eq!(
+            scene
+                .offscreen_surfaces
+                .iter()
+                .map(|s| s.id.0)
+                .collect::<Vec<_>>(),
+            [99, 7]
+        );
+        assert!(scene.offscreen_surfaces[0].order < scene.offscreen_surfaces[1].order);
+        assert_eq!(scene.len(), operations, "what a later frame replays stays");
+
+        // The animated glyph keeps its animation where it moved to, and an animated glyph
+        // changes in every frame.
+        let now = std::time::Instant::now();
+        assert_eq!(scene.animate(now), Some(now));
+        assert_eq!(scene.subpixel_sprites.len(), 1);
+        assert_eq!(scene.subpixel_sprites[0].color, red);
+        assert_eq!(scene.offscreen_surfaces[1].opacity, 0.5);
+    }
+
+    fn strip(x: f32, width: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: sp(x),
+                y: sp(0.0),
+            },
+            size: Size {
+                width: sp(width),
+                height: sp(10.0),
+            },
+        }
+    }
+
+    #[test]
+    fn only_what_overlaps_an_animation_above_it_stays_out_of_the_texture() {
+        let quad_at = |x: f32, width: f32, order: DrawOrder| Quad {
+            order,
+            bounds: strip(x, width),
+            content_mask: mask(),
+            background: crate::red().into(),
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.quads = vec![
+            quad_at(0.0, 100.0, 1),
+            // Above the animation in order, but apart from it.
+            quad_at(50.0, 10.0, 2),
+            // Over the animation, and over that.
+            quad_at(5.0, 10.0, 3),
+            quad_at(14.0, 16.0, 4),
+            quad_at(70.0, 10.0, 6),
+        ];
+        scene.offscreen_surfaces = vec![OffscreenSurface {
+            order: 2,
+            bounds: strip(0.0, 10.0),
+            ..fading(7, 1.0)
+        }];
+        scene.animated_surfaces = 1;
+        // Apart from what stays, but its blur reads what stays.
+        scene.backdrop_filters = vec![BackdropFilter {
+            order: 5,
+            bounds: strip(40.0, 8.0),
+            filters: smallvec::smallvec![ScaledFilter::Blur(sp(3.0))],
+            ..backdrop()
+        }];
+
+        assert!(scene.cache_below_animations(OffscreenSurfaceId(99), window_size()));
+        let xs = |quads: &[Quad]| {
+            quads
+                .iter()
+                .map(|q| q.bounds.origin.x.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(xs(&scene.quads), [5.0, 14.0]);
+        assert_eq!(scene.backdrop_filters.len(), 1);
+        let cached = scene.offscreen_surfaces[0].scene.clone().unwrap();
+        assert_eq!(xs(&cached.quads), [0.0, 50.0, 70.0], "in their own order");
+        assert!(cached.backdrop_filters.is_empty());
+        assert_eq!(
+            scene
+                .offscreen_surfaces
+                .iter()
+                .map(|s| s.id.0)
+                .collect::<Vec<_>>(),
+            [99, 7]
+        );
+    }
+
+    #[test]
+    fn a_filter_group_around_an_animation_stays_whole() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(boundary(true));
+        scene.insert_primitive(quad());
+        scene.insert_primitive(fading(7, 1.0));
+        scene.insert_primitive(boundary(false));
+        scene.finish();
+        assert!(!scene.cache_below_animations(OffscreenSurfaceId(99), window_size()));
+        assert_eq!(scene.quads.len(), 2);
+        assert_eq!(scene.offscreen_surfaces.len(), 1);
+    }
+
+    #[test]
+    fn a_scene_without_animations_or_with_nothing_below_them_is_left_whole() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.finish();
+        assert!(!scene.cache_below_animations(OffscreenSurfaceId(99), window_size()));
+        let mut scene = Scene::default();
+        scene.insert_primitive(fading(7, 1.0));
+        scene.insert_primitive(Quad {
+            background: crate::red().into(),
+            ..quad()
+        });
+        scene.finish();
+        assert!(!scene.cache_below_animations(OffscreenSurfaceId(99), window_size()));
+        assert_eq!(scene.animate(std::time::Instant::now()), None);
+    }
+
+    #[test]
+    fn a_border_around_an_animation_goes_into_the_texture() {
+        let square = |x: f32, y: f32, side: f32| Bounds {
+            origin: Point { x: sp(x), y: sp(y) },
+            size: Size {
+                width: sp(side),
+                height: sp(side),
+            },
+        };
+        let border = |bounds| Quad {
+            bounds,
+            border_widths: Edges::all(sp(2.0)),
+            border_color: crate::black(),
+            ..quad()
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            background: crate::red().into(),
+            ..quad()
+        });
+        scene.insert_primitive(OffscreenSurface {
+            bounds: square(40.0, 40.0, 10.0),
+            ..fading(7, 1.0)
+        });
+        scene.insert_primitive(border(full_bounds()));
+        // One whose left side crosses the animation.
+        scene.insert_primitive(border(square(45.0, 30.0, 30.0)));
+        scene.finish();
+        assert!(scene.cache_below_animations(OffscreenSurfaceId(99), window_size()));
+        assert_eq!(scene.quads.len(), 1);
+        assert_eq!(scene.quads[0].bounds, square(45.0, 30.0, 30.0));
+        let cached = scene.offscreen_surfaces[0].scene.clone().unwrap();
+        assert_eq!(cached.quads.len(), 2);
     }
 
     /// A 100x100 quad whose bounds don't overlap `full_bounds()` (used to exercise the

@@ -870,6 +870,114 @@ mod tests {
         });
     }
 
+    /// A background, and over it a surface whose opacity is the one `opacity` holds, in
+    /// hundredths, until `until`.
+    struct FadingSurface {
+        opacity: Arc<std::sync::atomic::AtomicU32>,
+        until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    }
+
+    const FADING_ID: OffscreenSurfaceId = OffscreenSurfaceId(321);
+
+    impl Render for FadingSurface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (opacity, until) = (self.opacity.clone(), self.until.clone());
+            crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    window.paint_quad(crate::fill(bounds, rgb(0x102030)));
+                    let animation = crate::OpacityAnimation::new(move |_| crate::OpacityFrame {
+                        opacity: opacity.load(std::sync::atomic::Ordering::SeqCst) as f32 / 100.,
+                        next_change: *until.lock().unwrap(),
+                    });
+                    let cursor = crate::bounds(bounds.origin, crate::size(px(8.), px(16.)));
+                    assert!(window.paint_offscreen_animated(
+                        FADING_ID,
+                        cursor,
+                        true,
+                        animation,
+                        |window| window.paint_quad(crate::fill(cursor, rgb(0xffffff))),
+                    ));
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[crate::test]
+    fn a_fading_surface_is_presented_without_a_draw_over_a_cached_frame(cx: &mut TestAppContext) {
+        let opacity = Arc::new(std::sync::atomic::AtomicU32::new(100));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let until = Arc::new(std::sync::Mutex::new(Some(later)));
+        let (root, cx) = cx.add_window_view(|_, _| FadingSurface {
+            opacity: opacity.clone(),
+            until: until.clone(),
+        });
+        cx.run_until_parked();
+        let fading = |window: &Window| {
+            window
+                .rendered_frame
+                .scene
+                .offscreen_surfaces
+                .iter()
+                .find(|surface| surface.id == FADING_ID)
+                .cloned()
+                .unwrap()
+        };
+        present(cx);
+        cx.update(|window, cx| {
+            assert!(window.animating.get());
+            assert_eq!(window.next_animation_frame.get(), Some(later));
+            assert_eq!(fading(window).opacity, 1.0);
+            assert_eq!(
+                window.rendered_frame.scene.quads.len(),
+                1,
+                "a frame presented once is left whole"
+            );
+            assert!(!crate::window::animation_frame_due(
+                window.next_animation_frame.get(),
+                std::time::Instant::now()
+            ));
+            assert!(crate::window::animation_frame_due(
+                window.next_animation_frame.get(),
+                later
+            ));
+
+            opacity.store(25, std::sync::atomic::Ordering::SeqCst);
+            window.present();
+            let scene = &window.rendered_frame.scene;
+            assert_eq!(
+                fading(window).opacity,
+                0.25,
+                "presenting applies the opacity"
+            );
+            assert!(
+                scene.quads.is_empty(),
+                "the background moved into the texture"
+            );
+            let below = &scene.offscreen_surfaces[0];
+            assert_eq!(below.id, crate::window::BELOW_ANIMATIONS_SURFACE_ID);
+            assert!(below.order < fading(window).order);
+            assert!(
+                below.scene.is_none(),
+                "a presented frame composites what is below the fading surface from its texture"
+            );
+
+            // A draw paints the whole frame again, which its first present leaves whole.
+            root.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            window.present();
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+            assert_eq!(fading(window).opacity, 0.25);
+
+            // A surface whose opacity stays as it is presents no more frames.
+            *until.lock().unwrap() = None;
+            window.present();
+            assert!(!window.animating.get());
+            assert_eq!(window.next_animation_frame.get(), None);
+        });
+    }
+
     #[crate::test]
     fn glyph_colour_keys_match_whatever_their_opacity(cx: &mut TestAppContext) {
         struct Keys;

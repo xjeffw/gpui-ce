@@ -957,6 +957,23 @@ enum InputModality {
     Keyboard,
 }
 
+/// The id of the offscreen surface that holds what is below the animations of a frame presented
+/// again for them (`Scene::cache_below_animations`).
+pub(crate) const BELOW_ANIMATIONS_SURFACE_ID: OffscreenSurfaceId =
+    OffscreenSurfaceId(0x9e37_79b9_7f4a_7c15);
+
+/// How early before an animation's next change a frame request presents it: a request comes
+/// once a display refresh, so presenting the change at the request just before it shows it at
+/// about the same refresh as one presented on time would.
+const ANIMATION_FRAME_SLACK: Duration = Duration::from_millis(4);
+
+/// Whether a frame request at `now` presents a frame for animations that next change at
+/// `next_change`, which is `None` for animations that are not known to change at any moment and
+/// so are presented in every frame.
+pub(crate) fn animation_frame_due(next_change: Option<Instant>, now: Instant) -> bool {
+    next_change.is_none_or(|next_change| next_change <= now + ANIMATION_FRAME_SLACK)
+}
+
 /// A background layer of the frame being painted, which `Window::with_background_layer` adds to.
 struct PendingBackgroundLayer {
     /// The index of its offscreen surface in the scene's.
@@ -999,6 +1016,7 @@ impl PendingBackgroundLayer {
             },
             opacity: if empty { 0.0 } else { self.opacity },
             scene: Some(Arc::new(scene)),
+            opacity_animation: None,
         }
     }
 }
@@ -1067,9 +1085,16 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
-    /// Whether the frame last presented holds animated sprites, which the window presents again
-    /// in every frame without drawing it.
+    /// Whether the frame last presented holds animations that change it again, for which the
+    /// window presents it again without drawing it.
     pub(crate) animating: Rc<Cell<bool>>,
+    /// When the animations of the frame last presented next change it (`Scene::animate`).
+    pub(crate) next_animation_frame: Rc<Cell<Option<Instant>>>,
+    /// Whether the frame drawn last has been presented.
+    rendered_frame_presented: bool,
+    /// Whether the frame drawn last composites what is below its animations from a texture
+    /// (`Scene::cache_below_animations`).
+    rendered_frame_cached: bool,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1384,6 +1409,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let animating = Rc::new(Cell::new(false));
+        let next_animation_frame = Rc::new(Cell::new(None));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1494,6 +1520,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let animating = animating.clone();
+            let next_animation_frame = next_animation_frame.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             move |request_frame_options| {
@@ -1568,7 +1595,9 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present || animating.get() {
+                } else if needs_present
+                    || (animating.get() && animation_frame_due(next_animation_frame.get(), now))
+                {
                     handle
                         .update(&mut cx, |_, window, _| window.present())
                         .log_err();
@@ -1778,6 +1807,9 @@ impl Window {
             hovered,
             needs_present,
             animating,
+            next_animation_frame,
+            rendered_frame_presented: false,
+            rendered_frame_cached: false,
             input_rate_tracker,
             #[cfg(feature = "input-latency-histogram")]
             input_latency_tracker: InputLatencyTracker::new()?,
@@ -2746,6 +2778,8 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.rendered_frame_presented = false;
+        self.rendered_frame_cached = false;
         self.next_frame.clear();
         self.background_layers.clear();
         let current_focus_path = self.rendered_frame.focus_path();
@@ -2865,9 +2899,28 @@ impl Window {
 
     #[profiling::function]
     pub(crate) fn present(&mut self) {
-        let animating = self.rendered_frame.scene.is_animated();
-        if animating {
-            self.rendered_frame.scene.animate(std::time::Instant::now());
+        let animated = self.rendered_frame.scene.is_animated();
+        let next_change = if animated {
+            self.rendered_frame.scene.animate(Instant::now())
+        } else {
+            None
+        };
+        if next_change.is_some() && self.rendered_frame_presented && !self.rendered_frame_cached {
+            // The frame is presented again for its animations, and will be again: render what is
+            // below them once, into a texture that the frames from now on composite. A frame
+            // presented once, as each one is while it changes with every frame, is left whole.
+            let size = self
+                .platform_window
+                .content_size()
+                .scale(self.scale_factor());
+            let size = crate::size(
+                DevicePixels(size.width.0.ceil().max(1.) as i32),
+                DevicePixels(size.height.0.ceil().max(1.) as i32),
+            );
+            self.rendered_frame
+                .scene
+                .cache_below_animations(BELOW_ANIMATIONS_SURFACE_ID, size);
+            self.rendered_frame_cached = true;
         }
         self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "input-latency-histogram")]
@@ -2879,14 +2932,16 @@ impl Window {
         // presents it again and `draw` knows its offscreen captures are still undelivered.
         let presented = self.platform_window.last_frame_presented();
         self.needs_present.set(!presented);
-        if presented && animating {
+        if presented && animated {
             // The frame is presented again for its animations, and its offscreen surfaces'
             // textures now hold what it captured.
             self.rendered_frame
                 .scene
                 .forget_presented_offscreen_scenes();
         }
-        self.animating.set(animating);
+        self.rendered_frame_presented |= presented;
+        self.animating.set(next_change.is_some());
+        self.next_animation_frame.set(next_change);
         profiling::finish_frame!();
     }
 
@@ -4696,6 +4751,50 @@ impl Window {
         opacity: f32,
         paint: impl FnOnce(&mut Self),
     ) {
+        self.paint_offscreen_surface(id, bounds, dirty, opacity, None, paint);
+    }
+
+    /// Paint a scene into a cached offscreen target, then composite that target into this frame
+    /// at the opacity that `animation` gives it as each frame is presented.
+    ///
+    /// The window applies the animation when it presents a frame, and presents frames for it
+    /// only when the opacity changes, so that a surface that only fades, as a blinking cursor
+    /// does, needs no frame to be drawn. The surface sorts above everything painted before it, and
+    /// a frame presented again for it composites all of that from one texture rendered once.
+    ///
+    /// Returns whether the surface animates. One painted inside another offscreen surface or a
+    /// background layer is composited from a texture that is not rendered again as frames are
+    /// presented, so it keeps the opacity it has now; its caller draws frames to animate it.
+    pub fn paint_offscreen_animated(
+        &mut self,
+        id: OffscreenSurfaceId,
+        bounds: Bounds<Pixels>,
+        dirty: bool,
+        animation: crate::OpacityAnimation,
+        paint: impl FnOnce(&mut Self),
+    ) -> bool {
+        let opacity = animation.frame(Instant::now()).opacity;
+        let animated = self.offscreen_depth == 0 && self.background_layer.is_none();
+        self.paint_offscreen_surface(
+            id,
+            bounds,
+            dirty,
+            opacity,
+            animated.then_some(animation),
+            paint,
+        );
+        animated
+    }
+
+    fn paint_offscreen_surface(
+        &mut self,
+        id: OffscreenSurfaceId,
+        bounds: Bounds<Pixels>,
+        dirty: bool,
+        opacity: f32,
+        opacity_animation: Option<crate::OpacityAnimation>,
+        paint: impl FnOnce(&mut Self),
+    ) {
         self.invalidator.debug_assert_paint();
 
         let snapped_bounds = self.cover_bounds(bounds);
@@ -4767,6 +4866,7 @@ impl Window {
                 size: target_size,
                 opacity,
                 scene: background_scene,
+                opacity_animation: None,
             });
         }
         self.next_frame.scene.insert_primitive(OffscreenSurface {
@@ -4777,6 +4877,7 @@ impl Window {
             size: target_size,
             opacity,
             scene,
+            opacity_animation,
         });
     }
 
